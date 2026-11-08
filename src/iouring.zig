@@ -488,6 +488,8 @@ pub const Ring = struct {
     /// valid and unchanged until the matching completion arrives. `taskIdx` is
     /// opaque user data echoed back in the resulting `CQE` to identify the
     /// operation. A short write is possible, so check `CQE.result()`.
+    /// `rw_flags` are the `RWF_*` flags (e.g. `RWF.DSYNC`) forwarded to the
+    /// kernel in `sqe.rw_flags`.
     pub inline fn pushWrite(
         self: *Self,
         targetFd: posix.fd_t,
@@ -495,6 +497,7 @@ pub const Ring = struct {
         dataPtr: [*]const u8,
         len: usize,
         flags: TaskFlags,
+        rw_flags: u32,
     ) !void {
         const targetSlot = try self.getOpSlot();
         const sqe = targetSlot.entry;
@@ -505,6 +508,7 @@ pub const Ring = struct {
         sqe.len = @intCast(len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+        sqe.rw_flags = rw_flags;
 
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
@@ -518,7 +522,8 @@ pub const Ring = struct {
     /// several writes to distinct offsets on the same fd. The kernel reads
     /// `dataPtr` asynchronously, so that buffer must stay valid and unchanged
     /// until the matching completion arrives. A short write is possible, so
-    /// check `CQE.result()`.
+    /// check `CQE.result()`. `rw_flags` are the `RWF_*` flags (e.g.
+    /// `RWF.DSYNC`) forwarded to the kernel in `sqe.rw_flags`.
     pub inline fn pushWriteOffset(
         self: *Self,
         targetFd: posix.fd_t,
@@ -527,6 +532,7 @@ pub const Ring = struct {
         dataPtr: [*]const u8,
         len: usize,
         flags: TaskFlags,
+        rw_flags: u32,
     ) !void {
         const targetSlot = try self.getOpSlot();
         const sqe = targetSlot.entry;
@@ -540,6 +546,7 @@ pub const Ring = struct {
         sqe.len = @intCast(len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+        sqe.rw_flags = rw_flags;
 
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
@@ -552,13 +559,15 @@ pub const Ring = struct {
     /// asynchronously, so all of them must stay valid and unchanged until the
     /// matching completion arrives. A short write is possible, so check
     /// `CQE.result()`. `taskIdx` is opaque user data echoed back in the
-    /// resulting `CQE` to identify the operation.
+    /// resulting `CQE` to identify the operation. `rw_flags` are the `RWF_*`
+    /// flags (e.g. `RWF.DSYNC`) forwarded to the kernel in `sqe.rw_flags`.
     pub inline fn pushWritev(
         self: *Self,
         targetFd: posix.fd_t,
         taskIdx: u64,
         iovecs: []const posix.iovec_const,
         flags: TaskFlags,
+        rw_flags: u32,
     ) !void {
         const targetSlot = try self.getOpSlot();
         const sqe = targetSlot.entry;
@@ -570,6 +579,7 @@ pub const Ring = struct {
         sqe.len = @intCast(iovecs.len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+        sqe.rw_flags = rw_flags;
 
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
@@ -1660,6 +1670,8 @@ pub const BatchSQ = struct {
     /// Reserves and fills a plain file write in the batch, mirroring
     /// `Ring.pushWrite` (including the buffer lifetime requirement). Returns
     /// null when the batch is full, in which case nothing was reserved.
+    /// `rw_flags` are the `RWF_*` flags (e.g. `RWF.DSYNC`) forwarded to the
+    /// kernel in `sqe.rw_flags`.
     pub inline fn pushWrite(
         self: *Self,
         targetFd: posix.fd_t,
@@ -1667,6 +1679,7 @@ pub const BatchSQ = struct {
         dataPtr: [*]const u8,
         len: usize,
         flags: TaskFlags,
+        rw_flags: u32,
     ) ?void {
         const sqe = self.reserve() orelse return null;
 
@@ -1676,11 +1689,14 @@ pub const BatchSQ = struct {
         sqe.len = @intCast(len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+        sqe.rw_flags = rw_flags;
     }
 
     /// Reserves and fills a plain file write at an explicit offset in the
     /// batch, mirroring `Ring.pushWriteOffset` (including the buffer lifetime
     /// requirement). Returns null when the batch is full.
+    /// `rw_flags` are the `RWF_*` flags (e.g. `RWF.DSYNC`) forwarded to the
+    /// kernel in `sqe.rw_flags`.
     pub inline fn pushWriteOffset(
         self: *Self,
         targetFd: posix.fd_t,
@@ -1689,6 +1705,7 @@ pub const BatchSQ = struct {
         dataPtr: [*]const u8,
         len: usize,
         flags: TaskFlags,
+        rw_flags: u32,
     ) ?void {
         const sqe = self.reserve() orelse return null;
 
@@ -1699,6 +1716,7 @@ pub const BatchSQ = struct {
         sqe.len = @intCast(len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+        sqe.rw_flags = rw_flags;
     }
 
     /// Reserves and fills a read at an explicit offset in the batch, mirroring
@@ -1913,9 +1931,18 @@ pub const StreamSQ = struct {
         return sqe;
     }
 
+    /// Whether the stream window has room for one more operation without a
+    /// commit. Mirrors the occupancy test `reserve` applies against the head
+    /// captured at open (or by the last commit). No side effects.
+    pub fn hasRoom(self: *const Self) bool {
+        return self.tail -% self.head < self.ring.sq_mask + 1;
+    }
+
     /// Reserves and fills a plain file write in the stream, mirroring
     /// `Ring.pushWrite` (including the buffer lifetime requirement). Returns
     /// null when the window is full, in which case nothing was reserved.
+    /// `rw_flags` are the `RWF_*` flags (e.g. `RWF.DSYNC`) forwarded to the
+    /// kernel in `sqe.rw_flags`.
     pub inline fn pushWrite(
         self: *Self,
         targetFd: posix.fd_t,
@@ -1923,6 +1950,7 @@ pub const StreamSQ = struct {
         dataPtr: [*]const u8,
         len: usize,
         flags: TaskFlags,
+        rw_flags: u32,
     ) ?void {
         const sqe = self.reserve() orelse return null;
 
@@ -1932,11 +1960,14 @@ pub const StreamSQ = struct {
         sqe.len = @intCast(len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+        sqe.rw_flags = rw_flags;
     }
 
     /// Reserves and fills a plain file write at an explicit offset in the
     /// stream, mirroring `Ring.pushWriteOffset` (including the buffer lifetime
     /// requirement). Returns null when the window is full.
+    /// `rw_flags` are the `RWF_*` flags (e.g. `RWF.DSYNC`) forwarded to the
+    /// kernel in `sqe.rw_flags`.
     pub inline fn pushWriteOffset(
         self: *Self,
         targetFd: posix.fd_t,
@@ -1945,6 +1976,7 @@ pub const StreamSQ = struct {
         dataPtr: [*]const u8,
         len: usize,
         flags: TaskFlags,
+        rw_flags: u32,
     ) ?void {
         const sqe = self.reserve() orelse return null;
 
@@ -1955,6 +1987,7 @@ pub const StreamSQ = struct {
         sqe.len = @intCast(len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+        sqe.rw_flags = rw_flags;
     }
 
     /// Reserves and fills a read at an explicit offset in the stream, mirroring
@@ -2454,3 +2487,51 @@ pub const ReorderBuffer = struct {
         self.first = second;
     }
 };
+
+test "write pushes carry rw_flags into the SQE" {
+    const depth = 8;
+    var entries: [depth]linux.io_uring_sqe = undefined;
+    var array: [depth]u32 = undefined;
+    var head: u32 = 0;
+    var tail: u32 = 1;
+
+    // A fabricated SQ ring: only the fields the write family touches are set
+    // up, and head differs from tail so `commitOp` takes its early-exit path
+    // and never reaches `io_uring_enter`.
+    var ring: Ring = undefined;
+    ring.fd = -1;
+    ring.sq_head = &head;
+    ring.sq_tail = &tail;
+    ring.sq_mask = depth - 1;
+    ring.sq_array = &array;
+    ring.sq_entries = &entries;
+
+    try ring.pushWrite(-1, 0, "x", 1, .{}, linux.RWF.DSYNC);
+    try std.testing.expectEqual(linux.RWF.DSYNC, ring.sq_entries[1].rw_flags);
+
+    try ring.pushWrite(-1, 0, "x", 1, .{}, 0);
+    try std.testing.expectEqual(@as(u32, 0), ring.sq_entries[2].rw_flags);
+
+    try ring.pushWriteOffset(-1, 0, 0, "x", 1, .{}, linux.RWF.DSYNC);
+    try std.testing.expectEqual(linux.RWF.DSYNC, ring.sq_entries[3].rw_flags);
+
+    var iovecs = [_]posix.iovec_const{.{ .base = "x", .len = 1 }};
+    try ring.pushWritev(-1, 0, &iovecs, .{}, linux.RWF.DSYNC);
+    try std.testing.expectEqual(linux.RWF.DSYNC, ring.sq_entries[4].rw_flags);
+
+    var batch = ring.batchedSQ().?;
+    try std.testing.expect(batch.pushWrite(-1, 0, "x", 1, .{}, linux.RWF.DSYNC) != null);
+    try std.testing.expectEqual(linux.RWF.DSYNC, ring.sq_entries[5].rw_flags);
+    try std.testing.expect(batch.pushWriteOffset(-1, 0, 0, "x", 1, .{}, 0) != null);
+    try std.testing.expectEqual(@as(u32, 0), ring.sq_entries[6].rw_flags);
+
+    var stream: StreamSQ = .{ .ring = &ring, .head = 0, .tail = 0 };
+    try std.testing.expect(stream.hasRoom());
+    var pushed: u32 = 0;
+    while (pushed < depth) : (pushed += 1) {
+        try std.testing.expect(stream.pushWrite(-1, 0, "x", 1, .{}, linux.RWF.DSYNC) != null);
+    }
+    try std.testing.expectEqual(linux.RWF.DSYNC, ring.sq_entries[0].rw_flags);
+    try std.testing.expect(!stream.hasRoom());
+    try std.testing.expect(stream.pushWrite(-1, 0, "x", 1, .{}, 0) == null);
+}

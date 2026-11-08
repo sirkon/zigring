@@ -792,7 +792,7 @@ test "create and write file" {
     var fileFd = cqe.res;
 
     const helloWorld = "Hello World!\n";
-    try ring.pushWrite(fileFd, 1, helloWorld, helloWorld.len, .{});
+    try ring.pushWrite(fileFd, 1, helloWorld, helloWorld.len, .{}, 0);
     cqe = try wait(&ring);
 
     try ring.pushClose(1, fileFd, .{});
@@ -837,7 +837,7 @@ test "write and read file at an explicit offset" {
     // requested offset (leaving a hole) and leave the file position untouched.
     const helloWorld = "Hello World!\n";
     const hole = 8;
-    try ring.pushWriteOffset(fileFd, 1, hole, helloWorld, helloWorld.len, .{});
+    try ring.pushWriteOffset(fileFd, 1, hole, helloWorld, helloWorld.len, .{}, 0);
     cqe = try wait(&ring);
     try std.testing.expectEqual(helloWorld.len, cqe.result());
 
@@ -898,7 +898,7 @@ test "writev and readv file" {
         .{ .base = seg3.ptr, .len = seg3.len },
     };
 
-    try ring.pushWritev(writeFd, 1, &writeIovecs, .{});
+    try ring.pushWritev(writeFd, 1, &writeIovecs, .{}, 0);
     cqe = try wait(&ring);
     try std.testing.expectEqual(total, cqe.result());
 
@@ -1094,7 +1094,7 @@ test "streamedSQ survives many commit rounds" {
     // each commit the stream would wedge once the SQ filled up.
     var round: u32 = 0;
     while (round < 16) : (round += 1) {
-        while (stream.pushWrite(fileFd, round, "x", 1, .{}) == null) {
+        while (stream.pushWrite(fileFd, round, "x", 1, .{}, 0) == null) {
             try stream.commit();
         }
         try stream.commit();
@@ -1106,6 +1106,54 @@ test "streamedSQ survives many commit rounds" {
         cqe = try wait(&ring);
         try std.testing.expect(cqe.res > 0);
     }
+}
+
+test "StreamSQ window occupancy is observable via hasRoom" {
+    const Manager = @import("ring_factory.zig").Factory;
+
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    var mgr: Manager = undefined;
+    try mgr.init(arena.allocator(), 1);
+    defer mgr.deinit();
+
+    var ring: Ring = undefined;
+    try mgr.acquireRing(&ring, 8, 1);
+
+    try ring.pushOpenDir(1, 0, "/tmp", .{});
+    var cqe = try wait(&ring);
+    const dirFd = cqe.res;
+
+    try ring.pushOpenFile(1, dirFd, "hasroom.txt", linux.O{ .CREAT = true, .TRUNC = true, .ACCMODE = .WRONLY }, .{});
+    cqe = try wait(&ring);
+    const fileFd = cqe.res;
+    defer _ = linux.close(fileFd);
+
+    var stream: StreamSQ = undefined;
+    ring.streamedSQ(&stream);
+
+    // An empty window always has room.
+    try std.testing.expect(stream.hasRoom());
+
+    // Fill the window without committing: hasRoom must flip exactly when the
+    // ring depth is exhausted.
+    var pushed: u32 = 0;
+    while (stream.pushWrite(fileFd, 1, "x", 1, .{}, 0) != null) {
+        pushed += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 8), pushed);
+    try std.testing.expect(!stream.hasRoom());
+
+    // Draining the completions lets the kernel consume the SQEs, and the next
+    // commit re-reads the live head, sliding the window forward again.
+    try stream.commit();
+    var drained: u32 = 0;
+    while (drained < pushed) : (drained += 1) {
+        cqe = try wait(&ring);
+        try std.testing.expect(cqe.res > 0);
+    }
+    try stream.commit();
+    try std.testing.expect(stream.hasRoom());
 }
 
 test "one thread wakes another that is waiting on CQ" {

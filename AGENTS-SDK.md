@@ -121,8 +121,9 @@ unchanged until the matching completion is consumed.
 
 | Signature                                                                | Operation              | Notes                                      |
 |--------------------------------------------------------------------------|------------------------|--------------------------------------------|
-| `pushWrite(targetFd, taskIdx, dataPtr, len, flags)`                      | `WRITE`                | Short writes possible; check `res`.        |
-| `pushWritev(targetFd, taskIdx, iovecs, flags)`                           | `WRITEV`               | Gathers `iovecs`; short writes possible.   |
+| `pushWrite(targetFd, taskIdx, dataPtr, len, flags, rw_flags)`                 | `WRITE`                | Short writes possible; check `res`.        |
+| `pushWriteOffset(targetFd, taskIdx, fileOffset, dataPtr, len, flags, rw_flags)` | `WRITE` at `fileOffset` | Leaves the file position untouched.       |
+| `pushWritev(targetFd, taskIdx, iovecs, flags, rw_flags)`                   | `WRITEV`               | Gathers `iovecs`; short writes possible.   |
 | `pushRead(targetFd, taskIdx, dst, flags)`                                | `READ`                 | Short reads possible; check `res`.         |
 | `pushReadv(targetFd, taskIdx, iovecs, flags)`                            | `READV`                | Scatters into `iovecs`; short reads possible. |
 | `pushSend(targetFd, taskIdx, dataPtr, len, flags)`                       | `SEND`                 | Copied send.                               |
@@ -149,6 +150,10 @@ unchanged until the matching completion is consumed.
 
 Gotchas:
 
+- **Write family `rw_flags`**: every write push (`pushWrite`, `pushWriteOffset`,
+  `pushWritev`, and their `BatchSQ`/`StreamSQ` mirrors) takes a trailing
+  `rw_flags: u32` forwarded verbatim into `sqe.rw_flags` — pass `0` for none,
+  `linux.RWF.DSYNC`/`RWF.SYNC` for persistence semantics, etc.
 - **Multishot ops**: while `CQE.hasMore()` is set the operation stays armed and
   keeps producing CQEs; the final CQE clears it (on error or cancel). Only one
   multishot receive per fd (a second fails with `-EBUSY`).
@@ -271,8 +276,10 @@ if (batch.pushSend(fd, 1, ptr, len, .{}) == null) return error.BatchFull;
 try batch.commit();
 ```
 
-- `BatchSQ` exposes only `pushWrite`, `pushSend`, `pushSendZC`, `pushAccept` and
-  `pushTimeoutForOp`; each returns `?void` (null when full, nothing reserved).
+- `BatchSQ` exposes only `pushWrite`, `pushWriteOffset`, `pushSend`,
+  `pushSendZC`, `pushAccept` and `pushTimeoutForOp`; each returns `?void` (null
+  when full, nothing reserved). The write pushes take the same trailing
+  `rw_flags` as `Ring.pushWrite`.
   It has **no** read/recv/open/close/listen/bind/connect/msgring/standalone-timeout
   helpers.
 - `BatchCQ.popCQE()` returns null once the captured tail is reached.
@@ -294,6 +301,17 @@ try stream.commit();
 
 Its push surface and `?void` return convention match `BatchSQ`; every push
 returns null while the window is full, and `commit` slides the window forward.
+The write pushes take the same trailing `rw_flags` as `Ring.pushWrite`.
+
+`hasRoom` is the side-effect-free pre-check for the window:
+
+```zig
+if (!stream.hasRoom()) try stream.commit(); // make room before pushing
+```
+
+It applies exactly the occupancy test the pushes use against the head captured
+at open (or by the last `commit`): true means the next push reserves an SQE,
+false means it would return null.
 
 ### Linked timeout (canonical batch usage)
 
