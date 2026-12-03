@@ -33,6 +33,7 @@ pub fn build(b: *std.Build) void {
     const integration_roots = [_][]const u8{
         "src/iouringtest.zig",
         "src/sendzc_test.zig",
+        "src/fixedfiles_test.zig",
     };
     for (integration_roots) |root| {
         const module = b.createModule(.{

@@ -25,13 +25,16 @@ zig fmt src/ build.zig  # formatting (source is already fmt-clean)
 
 - There is no separate lint step; `zig build` (default `install`) produces no
   useful artifact, so use `zig build test`.
-- `zig build test` compiles **three** test binaries (see `build.zig`): the
-  module root `src/root.zig` (unit tests of every private module), plus two
-  standalone integration roots `src/iouringtest.zig` and `src/sendzc_test.zig`.
+- `zig build test` compiles **four** test binaries (see `build.zig`): the
+  module root `src/root.zig` (unit tests of every private module), plus three
+  standalone integration roots `src/iouringtest.zig`, `src/sendzc_test.zig` and
+  `src/fixedfiles_test.zig`.
   Adding a new standalone test root requires registering it in `build.zig`.
-- Integration tests bind **hardcoded loopback ports** (`60006`, `60011`) and the
-  file test writes `/tmp/file.txt`. A leftover process on those ports or an
-  existing file can make tests flaky.
+- Integration tests bind **hardcoded loopback ports** (`60006`, `60011`,
+  `60013`, `60014`) and the file test writes `/tmp/file.txt`. A leftover process
+  on those ports or an existing file can make tests flaky. A test that registers
+  a *listener* in a fixed-file table should `unregisterFiles` before it ends,
+  because releasing it through `deinit` is asynchronous.
 - Tests print via `std.debug.print`; the runner reports `N/N tests passed`.
 
 ## Source layout
@@ -46,7 +49,7 @@ zig fmt src/ build.zig  # formatting (source is already fmt-clean)
 | `src/pthread.zig` | Hand-declared `extern "c"` pthread mutex/cond/thread wrappers. |
 | `src/time.zig` | vDSO `clock_gettime` helpers (`nowNs`, `monotonicNs`). |
 | `src/sockets.zig` | `createTCPServerSocket` / `createTCPClientSocket`. |
-| `src/iouringtest.zig`, `src/sendzc_test.zig` | Integration suites (standalone roots, not part of the library module). |
+| `src/iouringtest.zig`, `src/sendzc_test.zig`, `src/fixedfiles_test.zig` | Integration suites (standalone roots, not part of the library module). |
 
 Control flow is completion-driven: `Ring.push*` writes an SQE and (usually
 without a syscall, thanks to SQPOLL) wakes the poller; results arrive as `CQE`s
@@ -93,6 +96,31 @@ The integration tests model application logic as explicit FSMs (`echoServerFSM`,
   (release with `posix.munmap`, not `deinit`).
 - **Multishot ops** (`pushRecvMultishotZC`, `pushAcceptMultishot`) keep emitting
   CQEs while `hasMore()` is set; one multishot per fd.
+- **Registered files belong to the caller.** `registerFiles`/`updateFiles`/
+  `unregisterFiles` drive `io_uring_register` and validate nothing locally: the
+  slot bookkeeping, occupancy and table size are the caller's, and out-of-range
+  or empty slots come back as `-EBADF` in the CQE. Every kernel errno collapses
+  into one coarse error per method (`error.RegisterFilesFailed`,
+  `error.UpdateFilesFailed`, `error.UnregisterFilesFailed`). All three are
+  coarse *and* complete: a partial `updateFiles` window is a success.
+- **`pushCloseFixed` is a close-direct.** The slot index travels in
+  `splice_fd_in` as `slot + 1`, `IOSQE_FIXED_FILE` is forced off because
+  `io_close_prep` rejects it, and `IOSQE_ASYNC` is forced on. One successful CQE
+  both closes the file and frees the slot, so the slot is reusable through
+  `updateFiles` without `unregisterFiles`; `updateFiles(slot, -1)` afterwards is
+  an idempotent no-op.
+- **`unregisterFiles` releases the table, `deinit` only eventually.** Closing
+  the ring fd frees the table in the kernel, but asynchronously (the SQPOLL
+  thread exits first), so a port owned by a registered listener can stay busy
+  for a moment. `src/fixedfiles_test.zig` unregisters explicitly for that
+  reason; never unregister with fixed operations still in flight (they end with
+  `-EBADF`).
+- **Socket addresses live as long as the request.** `pushConnectAddr`,
+  `pushBindAddr` and their fixed forms take a pointer the kernel reads while the
+  SQE is processed; build the address with `Ring.sockaddrIn4`/`sockaddrIn6` into
+  a record that outlives the CQE. The `pushConnectIp4`/`pushBindIp4` sugar is
+  frame-local and therefore unsafe under SQPOLL: it survives only for the
+  integration tests and must go in the next major version.
 - **Linked timeouts.** `pushTimeoutForOp` must be pushed in the *same*
   `batchedSQ` batch as the operation it guards, otherwise the kernel rejects it
   with `-EINVAL`. See the "never happen" test.
@@ -125,6 +153,11 @@ The integration tests model application logic as explicit FSMs (`echoServerFSM`,
 - Test helpers in `iouringtest.zig`: `wait` (blocks via `park`), `waitNoMatterWhat`,
   `waitPeacefully`, `getAcceptedConn`. A `must(comptime msg, expr)` helper turns
   errors into panics with context.
+- `fixedfiles_test.zig` drives the registered-files layer on a single ring: it
+  has its own `wait`/`collect` pair (`collect` waits for a set of `user_data`
+  ids in any order) plus `listenOn`/`connectPair`/`Dial` helpers. Its soak
+  rotates 10k connections through four slots registered once, and it asserts
+  the coarse registration errors with `std.testing.expectError`.
 - Use `std.heap.ArenaAllocator` over `std.heap.page_allocator` in tests, and
   `std.testing.expectEqualStrings` / `expectEqualSlices` for payload checks.
 

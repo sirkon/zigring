@@ -277,6 +277,10 @@ pub const Ring = struct {
     /// After this the ring is invalid and must not be used again. This does not
     /// free the memory returned by `registerBuffers`: that mapping is owned by
     /// the caller and must be released with `posix.munmap`.
+    ///
+    /// Closing the ring fd also releases the fixed-file table in the kernel
+    /// (asynchronously, once the SQPOLL thread is gone), so there is no need to
+    /// call `unregisterFiles` first.
     pub fn deinit(self: *Self) void {
         posix.munmap(self.sq_mmap_ptr);
         posix.munmap(self.sqes_map_ptr);
@@ -364,6 +368,102 @@ pub const Ring = struct {
         }
 
         return backing_mem;
+    }
+
+    /// Registers `fds` as the ring's table of fixed files, so the
+    /// `push*Fixed` operations can address table slots instead of raw fds.
+    ///
+    /// The call is synchronous: `fds` is read during the syscall and is not
+    /// needed afterwards. Slot `i` refers to `fds[i]`; `-1` marks an empty
+    /// slot, so sparse tables with holes are allowed. After a successful
+    /// registration the kernel holds its own reference to every file, and the
+    /// raw fds may be closed while the table stays live.
+    ///
+    /// The table belongs to the caller: this library keeps no allocator, no
+    /// occupancy bitmap and no copy of its size. There is no local validation
+    /// either, so registering twice (`-EBUSY`), registering an empty slice
+    /// (`-EINVAL`) or exceeding `RLIMIT_NOFILE` (`-EMFILE`) are all reported by
+    /// the kernel as `error.RegisterFilesFailed`.
+    ///
+    /// Closing the ring fd in `deinit` releases the table, so `deinit` does not
+    /// call `unregisterFiles`. That release happens asynchronously (the SQPOLL
+    /// thread exits first), so a caller that needs the files gone immediately
+    /// must call `unregisterFiles`.
+    pub fn registerFiles(self: *Self, fds: []const posix.fd_t) !void {
+        return self.filesRegisterSyscall(
+            error.RegisterFilesFailed,
+            .REGISTER_FILES,
+            @intFromPtr(fds.ptr),
+            @intCast(fds.len),
+        );
+    }
+
+    /// Replaces `fds.len` slots of the fixed-file table, starting at slot
+    /// `start`, in a single syscall.
+    ///
+    /// A real fd takes over the slot while `-1` clears it. This is the point of
+    /// the table: a client connection arriving or leaving costs one update of
+    /// one slot instead of a full re-registration. The window must fit inside
+    /// the table (`start + fds.len` within its size) and be at most
+    /// `IORING_MAX_FILES_UPDATE` (32768) entries.
+    ///
+    /// A partial application counts as a success: the kernel stops at the first
+    /// failing slot and returns the number of slots it applied, exactly like
+    /// liburing. Updating a slot that `pushCloseFixed` has just freed is a
+    /// correct no-op, so no slot bookkeeping is needed on the caller side.
+    ///
+    /// There is no local validation: updating without a registered table
+    /// (`-ENXIO`) or past its end (`-EINVAL`) returns
+    /// `error.UpdateFilesFailed`.
+    pub fn updateFiles(self: *Self, start: u16, fds: []const posix.fd_t) !void {
+        const update = linux.io_uring_files_update{
+            .offset = start,
+            .resv = 0,
+            .fds = @intFromPtr(fds.ptr),
+        };
+
+        return self.filesRegisterSyscall(
+            error.UpdateFilesFailed,
+            .REGISTER_FILES_UPDATE,
+            @intFromPtr(&update),
+            @intCast(fds.len),
+        );
+    }
+
+    /// Drops the whole fixed-file table registered with `registerFiles`.
+    ///
+    /// Operations still in flight against fixed files complete with `-EBADF`
+    /// instead, so this must not be called while any of them is live. Calling
+    /// it when no table is registered returns `error.UnregisterFilesFailed`
+    /// (`-ENXIO`).
+    pub fn unregisterFiles(self: *Self) !void {
+        return self.filesRegisterSyscall(error.UnregisterFilesFailed, .UNREGISTER_FILES, 0, 0);
+    }
+
+    /// Wrapper around `io_uring_register(2)` that maps any kernel errno onto
+    /// the coarse error the calling method documents.
+    ///
+    /// `arg` and `nr` are passed through untouched, so each caller decides
+    /// whether they carry a pointer, a slice length or zero.
+    fn filesRegisterSyscall(
+        self: *Self,
+        comptime coarse: anyerror,
+        op: linux.IORING_REGISTER,
+        arg: usize,
+        nr: u32,
+    ) !void {
+        const res = std.os.linux.syscall4(
+            .io_uring_register,
+            @intCast(self.fd),
+            @backingInt(op),
+            arg,
+            nr,
+        );
+
+        if (linux.errno(res) != .SUCCESS) {
+            @branchHint(.cold);
+            return coarse;
+        }
     }
 
     /// mmap a pool of at least `rawSize` bytes, preferring 2 MiB huge pages
@@ -611,6 +711,37 @@ pub const Ring = struct {
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
 
+    /// Sends `len` bytes from `dataPtr` through slot `slot` of the fixed-file
+    /// table (`IORING_OP.SEND` with `IOSQE_FIXED_FILE`).
+    ///
+    /// `slot` is a `u16` index into the table registered with
+    /// `registerFiles`; pass `TaskFlags{ .fixed_file = true }` or not, the flag
+    /// is added here either way and setting it twice is harmless. `dataPtr`
+    /// must stay valid until the matching completion, exactly like `pushSend`.
+    ///
+    /// Nothing is validated locally: an index past the end of the table, or one
+    /// that points at a hole, comes back as `-EBADF` in the completion.
+    pub inline fn pushSendFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        dataPtr: [*]const u8,
+        len: usize,
+        flags: TaskFlags,
+    ) !void {
+        const targetSlot = try self.getOpSlot();
+        const sqe = targetSlot.entry;
+
+        sqe.opcode = linux.IORING_OP.SEND;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(dataPtr);
+        sqe.len = @intCast(len);
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+
+        return self.commitOp(targetSlot.idx, targetSlot.head);
+    }
+
     /// Zero-copy send (`IORING_OP.SEND_ZC`) straight out of a buffer that was
     /// registered with `registerBuffers` on this same ring.
     ///
@@ -838,6 +969,36 @@ pub const Ring = struct {
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
 
+    /// Receives up to `buf.len` bytes from slot `slot` of the fixed-file table
+    /// (`IORING_OP.RECV` with `IOSQE_FIXED_FILE`).
+    ///
+    /// `slot` is a `u16` index into the table registered with
+    /// `registerFiles`; the `IOSQE_FIXED_FILE` flag is added here, so passing
+    /// `TaskFlags{ .fixed_file = true }` as well is harmless. `buf` must stay
+    /// valid until the matching completion, exactly like `pushRecv`.
+    ///
+    /// Nothing is validated locally: an index past the end of the table, or one
+    /// that points at a hole, comes back as `-EBADF` in the completion.
+    pub inline fn pushRecvFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        buf: []u8,
+        flags: TaskFlags,
+    ) !void {
+        const targetSlot = try self.getOpSlot();
+        const sqe = targetSlot.entry;
+
+        sqe.opcode = linux.IORING_OP.RECV;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(buf.ptr);
+        sqe.len = @intCast(buf.len);
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+        sqe.user_data = taskIdx;
+
+        return self.commitOp(targetSlot.idx, targetSlot.head);
+    }
+
     /// Arms a multishot receive (`IORING_OP.RECV` with `IORING_RECV_MULTISHOT`)
     /// that keeps producing completions without being re-submitted.
     ///
@@ -980,6 +1141,39 @@ pub const Ring = struct {
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
 
+    /// Closes slot `slot` of the fixed-file table, a "close direct"
+    /// (`IORING_OP.CLOSE` with the file index in `splice_fd_in`).
+    ///
+    /// Unlike `pushClose`, this needs no raw fd: the kernel encodes the slot in
+    /// `splice_fd_in` as `slot + 1`, closes the file and frees the slot itself.
+    /// Once the completion reports `res == 0` the slot is empty and can be
+    /// reused by `updateFiles` without `unregisterFiles`; calling
+    /// `updateFiles(slot, -1)` afterwards is a correct no-op. The slot must not
+    /// be used between the push and the completion, except for pushing another
+    /// close on the same slot.
+    ///
+    /// `IOSQE_FIXED_FILE` is cleared here on purpose: `io_close_prep` rejects
+    /// it with `-EBADF`. The request is forced to the io-wq workers, since
+    /// closing can block.
+    pub inline fn pushCloseFixed(
+        self: *Self,
+        taskIdx: u64,
+        slot: u16,
+        flags: TaskFlags,
+    ) !void {
+        const targetSlot = try self.getOpSlot();
+        const sqe = targetSlot.entry;
+
+        sqe.opcode = linux.IORING_OP.CLOSE;
+        sqe.fd = 0;
+        // The close-direct file index is `slot + 1`; plain 0 means "no file".
+        sqe.splice_fd_in = @bitCast(@as(u32, slot) + 1);
+        sqe.user_data = taskIdx;
+        sqe.flags = (flags.flags() & ~@as(u8, linux.IOSQE_FIXED_FILE)) | linux.IOSQE_ASYNC;
+
+        return self.commitOp(targetSlot.idx, targetSlot.head);
+    }
+
     /// Arms a multishot accept (`IORING_OP.ACCEPT` with
     /// `IORING_ACCEPT_MULTISHOT`) on `listenFd`, which keeps delivering incoming
     /// connections without being re-submitted.
@@ -1084,60 +1278,127 @@ pub const Ring = struct {
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
 
-    /// Low-level bind primitive: submits `IORING_OP.BIND` for `socketFd`
-    /// against a raw POSIX socket address.
+    /// Binds `fd` to the local address described by `addr`/`len`
+    /// (`IORING_OP.BIND`).
     ///
-    /// `sockAddr`/`sockLen` describe the local address and must stay valid
-    /// until the operation completes, because the kernel reads them from the
-    /// SQE asynchronously. Callers normally do not need this directly: prefer
-    /// `pushBindIp4`/`pushBindIp6`, which build the address from a string.
-    inline fn pushBind(
+    /// This is the caller-owned lifetime form of the address: `addr` is passed
+    /// to the kernel as a pointer and must stay valid and unmodified until the
+    /// matching completion, because the SQE is processed asynchronously under
+    /// SQPOLL. `sockaddrIn4`/`sockaddrIn6` build the address; store it in a
+    /// record that outlives the operation rather than on the stack. `len` is
+    /// `@sizeOf` of the concrete address struct.
+    ///
+    /// On success the completion's `res` is 0. Calling `pushBindIp4`/`pushBindIp6`
+    /// is only safe when the SQE is guaranteed to be consumed before the method
+    /// returns, since those build the address in their own frame.
+    pub inline fn pushBindAddr(
         self: *Self,
-        socketFd: posix.fd_t,
+        fd: posix.fd_t,
         taskIdx: u64,
-        sockAddr: *const posix.sockaddr,
-        sockLen: u32,
+        addr: *const posix.sockaddr,
+        len: u32,
         flags: TaskFlags,
     ) !void {
         const targetSlot = try self.getOpSlot();
         const sqe = targetSlot.entry;
 
         sqe.opcode = linux.IORING_OP.BIND;
-        sqe.fd = socketFd;
+        sqe.fd = fd;
         // io_uring takes the address pointer in `addr` and its length in `off`
         // (which aliases `addr2` in the kernel ABI).
-        sqe.addr = @intFromPtr(sockAddr);
-        sqe.off = sockLen;
+        sqe.addr = @intFromPtr(addr);
+        sqe.off = len;
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
 
-    /// Low-level connect primitive: submits `IORING_OP.CONNECT` for `socketFd`
-    /// against a raw POSIX peer address.
+    /// Connects `fd` to the peer address described by `addr`/`len`
+    /// (`IORING_OP.CONNECT`).
     ///
-    /// `sockAddr`/`sockLen` describe the peer address and must stay valid until
-    /// the operation completes, because the kernel reads them from the SQE
-    /// asynchronously. Callers normally do not need this directly: prefer
-    /// `pushConnectIp4`/`pushConnectIp6`, which build the address from a string.
-    inline fn pushConnect(
+    /// This is the caller-owned lifetime form of the address: `addr` is passed
+    /// to the kernel as a pointer and must stay valid and unmodified until the
+    /// matching completion, because the SQE is processed asynchronously under
+    /// SQPOLL. The usual shape is a dial record that owns a
+    /// `posix.sockaddr.in` filled by `sockaddrIn4` and passes its address here.
+    /// `len` is `@sizeOf` of the concrete address struct.
+    ///
+    /// On success the completion's `res` is 0. Calling `pushConnectIp4`/
+    /// `pushConnectIp6` is only safe when the SQE is guaranteed to be consumed
+    /// before the method returns, since those build the address in their own
+    /// frame.
+    pub inline fn pushConnectAddr(
         self: *Self,
-        socketFd: posix.fd_t,
+        fd: posix.fd_t,
         taskIdx: u64,
-        sockAddr: *const posix.sockaddr,
-        sockLen: u32,
+        addr: *const posix.sockaddr,
+        len: u32,
         flags: TaskFlags,
     ) !void {
         const targetSlot = try self.getOpSlot();
         const sqe = targetSlot.entry;
 
         sqe.opcode = linux.IORING_OP.CONNECT;
-        sqe.fd = socketFd;
-        sqe.addr = @intFromPtr(sockAddr);
-        sqe.off = sockLen;
+        sqe.fd = fd;
+        sqe.addr = @intFromPtr(addr);
+        sqe.off = len;
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+
+        return self.commitOp(targetSlot.idx, targetSlot.head);
+    }
+
+    /// Binds slot `slot` of the fixed-file table to the local address described
+    /// by `addr`/`len` (`IORING_OP.BIND` with `IOSQE_FIXED_FILE`).
+    ///
+    /// Same caller-owned lifetime contract as `pushBindAddr`: the address must
+    /// outlive the completion. `IOSQE_FIXED_FILE` is added here, so passing
+    /// `TaskFlags{ .fixed_file = true }` as well is harmless.
+    pub inline fn pushBindAddrFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        addr: *const posix.sockaddr,
+        len: u32,
+        flags: TaskFlags,
+    ) !void {
+        const targetSlot = try self.getOpSlot();
+        const sqe = targetSlot.entry;
+
+        sqe.opcode = linux.IORING_OP.BIND;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(addr);
+        sqe.off = len;
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+
+        return self.commitOp(targetSlot.idx, targetSlot.head);
+    }
+
+    /// Connects slot `slot` of the fixed-file table to the peer address
+    /// described by `addr`/`len` (`IORING_OP.CONNECT` with `IOSQE_FIXED_FILE`).
+    ///
+    /// Same caller-owned lifetime contract as `pushConnectAddr`: the address
+    /// must outlive the completion. `IOSQE_FIXED_FILE` is added here, so passing
+    /// `TaskFlags{ .fixed_file = true }` as well is harmless.
+    pub inline fn pushConnectAddrFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        addr: *const posix.sockaddr,
+        len: u32,
+        flags: TaskFlags,
+    ) !void {
+        const targetSlot = try self.getOpSlot();
+        const sqe = targetSlot.entry;
+
+        sqe.opcode = linux.IORING_OP.CONNECT;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(addr);
+        sqe.off = len;
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
 
         return self.commitOp(targetSlot.idx, targetSlot.head);
     }
@@ -1148,6 +1409,11 @@ pub const Ring = struct {
     /// listen on every interface. The text is parsed and packed into a
     /// `sockaddr.in` for you, so callers never declare POSIX address structs or
     /// cast pointers by hand. `flags` carries the usual `TaskFlags`.
+    ///
+    /// Deprecated and unsafe under SQPOLL: the address lives in this method's
+    /// frame, so the poller may read it after it is gone. Use `sockaddrIn4` plus
+    /// `pushBindAddr` (or `pushBindAddrFixed`) instead; this sugar stays only
+    /// for the integration tests and goes away in the next major version.
     pub inline fn pushBindIp4(
         self: *Self,
         fd: posix.fd_t,
@@ -1156,13 +1422,8 @@ pub const Ring = struct {
         port: u16,
         flags: TaskFlags,
     ) !void {
-        const ip = try std.Io.net.Ip4Address.parse(ip_str, port);
-        const sock_addr = posix.sockaddr.in{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, ip.port),
-            .addr = @bitCast(ip.bytes),
-        };
-        try self.pushBind(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in), flags);
+        const sock_addr = try sockaddrIn4(ip_str, port);
+        try self.pushBindAddr(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in), flags);
     }
 
     /// Connects `fd` to the IPv4 endpoint `ip_str`:`port`.
@@ -1171,6 +1432,11 @@ pub const Ring = struct {
     /// and packed into a `sockaddr.in` for you, so callers never declare POSIX
     /// address structs or cast pointers by hand. `flags` carries the usual
     /// `TaskFlags`.
+    ///
+    /// Deprecated and unsafe under SQPOLL: the address lives in this method's
+    /// frame, so the poller may read it after it is gone. Use `sockaddrIn4` plus
+    /// `pushConnectAddr` (or `pushConnectAddrFixed`) instead; this sugar stays
+    /// only for the integration tests and goes away in the next major version.
     pub inline fn pushConnectIp4(
         self: *Self,
         fd: posix.fd_t,
@@ -1179,13 +1445,29 @@ pub const Ring = struct {
         port: u16,
         flags: TaskFlags,
     ) !void {
-        const ip = try std.Io.net.Ip4Address.parse(ip_str, port);
-        const sock_addr = posix.sockaddr.in{
-            .family = posix.AF.INET,
-            .port = std.mem.nativeToBig(u16, ip.port),
-            .addr = @bitCast(ip.bytes),
-        };
-        try self.pushConnect(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in), flags);
+        const sock_addr = try sockaddrIn4(ip_str, port);
+        try self.pushConnectAddr(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in), flags);
+    }
+
+    /// Connects slot `slot` of the fixed-file table to the IPv4 endpoint
+    /// `ip_str`:`port` (`IORING_OP.CONNECT` with `IOSQE_FIXED_FILE`).
+    ///
+    /// A convenience form of `pushConnectAddrFixed` that parses the address for
+    /// you. It packs the `sockaddr.in` into this method's frame, so it shares
+    /// the `pushConnectIp4` race and is only usable for SQEs that the kernel
+    /// consumes before the method returns. Asynchronous code must build the
+    /// address with `sockaddrIn4` in an owned record and call
+    /// `pushConnectAddrFixed`.
+    pub inline fn pushConnectIp4Fixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        ip_str: []const u8,
+        port: u16,
+        flags: TaskFlags,
+    ) !void {
+        const sock_addr = try sockaddrIn4(ip_str, port);
+        try self.pushConnectAddrFixed(slot, taskIdx, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in), flags);
     }
 
     /// Binds `fd` to the IPv6 endpoint `ip_str`:`port`.
@@ -1194,6 +1476,11 @@ pub const Ring = struct {
     /// on every interface. The text is parsed and packed into a `sockaddr.in6`
     /// for you, so callers never declare POSIX address structs or cast pointers
     /// by hand. `flags` carries the usual `TaskFlags`.
+    ///
+    /// Deprecated and unsafe under SQPOLL: the address lives in this method's
+    /// frame, so the poller may read it after it is gone. Use `sockaddrIn6` plus
+    /// `pushBindAddr` (or `pushBindAddrFixed`) instead; this sugar stays only
+    /// for the integration tests and goes away in the next major version.
     pub inline fn pushBindIp6(
         self: *Self,
         fd: posix.fd_t,
@@ -1202,15 +1489,8 @@ pub const Ring = struct {
         port: u16,
         flags: TaskFlags,
     ) !void {
-        const ip = try std.Io.net.Ip6Address.parse(ip_str, port);
-        const sock_addr = posix.sockaddr.in6{
-            .family = posix.AF.INET6,
-            .port = std.mem.nativeToBig(u16, ip.port),
-            .flowinfo = ip.flow,
-            .addr = ip.bytes,
-            .scope_id = 0,
-        };
-        try self.pushBind(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in6), flags);
+        const sock_addr = try sockaddrIn6(ip_str, port);
+        try self.pushBindAddr(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in6), flags);
     }
 
     /// Connects `fd` to the IPv6 endpoint `ip_str`:`port`.
@@ -1219,6 +1499,11 @@ pub const Ring = struct {
     /// and packed into a `sockaddr.in6` for you, so callers never declare POSIX
     /// address structs or cast pointers by hand. `flags` carries the usual
     /// `TaskFlags`.
+    ///
+    /// Deprecated and unsafe under SQPOLL: the address lives in this method's
+    /// frame, so the poller may read it after it is gone. Use `sockaddrIn6` plus
+    /// `pushConnectAddr` (or `pushConnectAddrFixed`) instead; this sugar stays
+    /// only for the integration tests and goes away in the next major version.
     pub inline fn pushConnectIp6(
         self: *Self,
         fd: posix.fd_t,
@@ -1227,15 +1512,39 @@ pub const Ring = struct {
         port: u16,
         flags: TaskFlags,
     ) !void {
+        const sock_addr = try sockaddrIn6(ip_str, port);
+        try self.pushConnectAddr(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in6), flags);
+    }
+
+    /// Builds an IPv4 socket address from its textual form and port.
+    ///
+    /// `ip_str` is dotted-decimal, for example "127.0.0.1". This is a pure
+    /// associated function without `self`: it allocates nothing and touches no
+    /// ring state, so the result can be stored in a record that outlives the
+    /// operation and handed to `pushConnectAddr`/`pushBindAddr`.
+    pub inline fn sockaddrIn4(ip_str: []const u8, port: u16) !posix.sockaddr.in {
+        const ip = try std.Io.net.Ip4Address.parse(ip_str, port);
+        return .{
+            .family = posix.AF.INET,
+            .port = std.mem.nativeToBig(u16, ip.port),
+            .addr = @bitCast(ip.bytes),
+        };
+    }
+
+    /// Builds an IPv6 socket address from its textual form and port.
+    ///
+    /// `ip_str` is the textual IPv6 form, for example "::1". Like `sockaddrIn4`
+    /// it is a pure associated function, so the result can live in a record
+    /// that outlives the operation.
+    pub inline fn sockaddrIn6(ip_str: []const u8, port: u16) !posix.sockaddr.in6 {
         const ip = try std.Io.net.Ip6Address.parse(ip_str, port);
-        const sock_addr = posix.sockaddr.in6{
+        return .{
             .family = posix.AF.INET6,
             .port = std.mem.nativeToBig(u16, ip.port),
             .flowinfo = ip.flow,
             .addr = ip.bytes,
             .scope_id = 0,
         };
-        try self.pushConnect(fd, user_data, @ptrCast(&sock_addr), @sizeOf(posix.sockaddr.in6), flags);
     }
 
     /// Submits `listen(2)` (`IORING_OP.LISTEN`) on `socketFd`, marking it ready
@@ -1762,6 +2071,89 @@ pub const BatchSQ = struct {
         sqe.flags = flags.flags();
     }
 
+    /// Reserves and fills a send through a fixed-file slot in the batch,
+    /// mirroring `Ring.pushSendFixed`. Returns null when the batch is full.
+    pub inline fn pushSendFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        dataPtr: [*]const u8,
+        len: usize,
+        flags: TaskFlags,
+    ) ?void {
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.SEND;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(dataPtr);
+        sqe.len = @intCast(len);
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+    }
+
+    /// Reserves and fills a receive through a fixed-file slot in the batch,
+    /// mirroring `Ring.pushRecvFixed` (including the buffer lifetime
+    /// requirement). Returns null when the batch is full.
+    pub inline fn pushRecvFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        buf: []u8,
+        flags: TaskFlags,
+    ) ?void {
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.RECV;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(buf.ptr);
+        sqe.len = @intCast(buf.len);
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+    }
+
+    /// Reserves and fills a close of a fixed-file slot in the batch, mirroring
+    /// `Ring.pushCloseFixed` (including the close-direct slot release).
+    /// Returns null when the batch is full.
+    pub inline fn pushCloseFixed(
+        self: *Self,
+        taskIdx: u64,
+        slot: u16,
+        flags: TaskFlags,
+    ) ?void {
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.CLOSE;
+        sqe.fd = 0;
+        sqe.splice_fd_in = @bitCast(@as(u32, slot) + 1);
+        sqe.user_data = taskIdx;
+        sqe.flags = (flags.flags() & ~@as(u8, linux.IOSQE_FIXED_FILE)) | linux.IOSQE_ASYNC;
+    }
+
+    /// Reserves and fills a connect from a fixed-file slot in the batch,
+    /// mirroring `Ring.pushConnectIp4Fixed`.
+    ///
+    /// The address is built in this method's frame, so it is only valid for
+    /// SQEs the kernel consumes before `commit` returns; it must not be used in
+    /// SQPOLL code. Returns null when the batch is full.
+    pub inline fn pushConnectIp4Fixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        ip_str: []const u8,
+        port: u16,
+        flags: TaskFlags,
+    ) ?void {
+        const sock_addr = Ring.sockaddrIn4(ip_str, port) catch return null;
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.CONNECT;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(&sock_addr);
+        sqe.off = @sizeOf(posix.sockaddr.in);
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+    }
+
     /// Zero-copy send, mirroring `Ring.pushSendZC`. See that method for the
     /// buffer lifetime and dual-completion semantics.
     pub inline fn pushSendZC(
@@ -2031,6 +2423,89 @@ pub const StreamSQ = struct {
         sqe.len = @intCast(len);
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
+    }
+
+    /// Reserves and fills a send through a fixed-file slot in the stream,
+    /// mirroring `Ring.pushSendFixed`. Returns null when the window is full.
+    pub inline fn pushSendFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        dataPtr: [*]const u8,
+        len: usize,
+        flags: TaskFlags,
+    ) ?void {
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.SEND;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(dataPtr);
+        sqe.len = @intCast(len);
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+    }
+
+    /// Reserves and fills a receive through a fixed-file slot in the stream,
+    /// mirroring `Ring.pushRecvFixed` (including the buffer lifetime
+    /// requirement). Returns null when the window is full.
+    pub inline fn pushRecvFixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        buf: []u8,
+        flags: TaskFlags,
+    ) ?void {
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.RECV;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(buf.ptr);
+        sqe.len = @intCast(buf.len);
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
+    }
+
+    /// Reserves and fills a close of a fixed-file slot in the stream, mirroring
+    /// `Ring.pushCloseFixed` (including the close-direct slot release).
+    /// Returns null when the window is full.
+    pub inline fn pushCloseFixed(
+        self: *Self,
+        taskIdx: u64,
+        slot: u16,
+        flags: TaskFlags,
+    ) ?void {
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.CLOSE;
+        sqe.fd = 0;
+        sqe.splice_fd_in = @bitCast(@as(u32, slot) + 1);
+        sqe.user_data = taskIdx;
+        sqe.flags = (flags.flags() & ~@as(u8, linux.IOSQE_FIXED_FILE)) | linux.IOSQE_ASYNC;
+    }
+
+    /// Reserves and fills a connect from a fixed-file slot in the stream,
+    /// mirroring `Ring.pushConnectIp4Fixed`.
+    ///
+    /// The address is built in this method's frame, so it is only valid for
+    /// SQEs the kernel consumes before `commit` returns; it must not be used in
+    /// SQPOLL code. Returns null when the window is full.
+    pub inline fn pushConnectIp4Fixed(
+        self: *Self,
+        slot: u16,
+        taskIdx: u64,
+        ip_str: []const u8,
+        port: u16,
+        flags: TaskFlags,
+    ) ?void {
+        const sock_addr = Ring.sockaddrIn4(ip_str, port) catch return null;
+        const sqe = self.reserve() orelse return null;
+
+        sqe.opcode = linux.IORING_OP.CONNECT;
+        sqe.fd = slot;
+        sqe.addr = @intFromPtr(&sock_addr);
+        sqe.off = @sizeOf(posix.sockaddr.in);
+        sqe.user_data = taskIdx;
+        sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
     }
 
     /// Zero-copy send, mirroring `Ring.pushSendZC`. See that method for the

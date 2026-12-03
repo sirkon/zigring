@@ -10,6 +10,17 @@
 //! syscall-free submissions, sockets are created with `SOCK_CLOEXEC` directly,
 //! and time is read through the vDSO. Link against libc, since the threading
 //! primitives are the real `pthread_*` symbols.
+//!
+//! Registered files are supported as an optional layer on top of that: a ring
+//! can register a table of fds (`Ring.registerFiles`) and then address table
+//! slots instead of raw fds through the `push*Fixed` operations
+//! (`pushRecvFixed`, `pushSendFixed`, `pushCloseFixed`,
+//! `pushConnectIp4Fixed`, `pushConnectAddrFixed`, `pushBindAddrFixed`). The
+//! table belongs to the caller, who owns the slot bookkeeping and its size;
+//! updating one slot costs a single syscall (`Ring.updateFiles`), so client
+//! connections can come and go without re-registering the whole table.
+//! `pushCloseFixed` is a close-direct: it closes the file and frees its slot in
+//! one step.
 
 const ring = @import("iouring.zig");
 const factory = @import("ring_factory.zig");
