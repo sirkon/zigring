@@ -131,6 +131,38 @@ pub const CQE = extern struct {
     }
 };
 
+/// Wakes the SQPOLL thread of `ring` only when it has parked itself, which the
+/// kernel advertises through the `IORING_SQ_NEED_WAKEUP` bit of the SQ flags.
+///
+/// Call this after the release store that publishes `ring.sq_tail`. The
+/// `seq_cst` load of the flags must follow that store: it stops the compiler
+/// and the CPU from sinking the store below it, which would let the poller set
+/// `NEED_WAKEUP` and fall asleep in the window between the two, leaving the
+/// batch unsubmitted until the poller's idle timeout.
+///
+/// Nothing is submitted here: the entries are already published through the
+/// tail, so the kernel picks them up as it wakes. A failed wakeup surfaces as
+/// `error.Unexpected`; the entries still reach the kernel once the poller wakes
+/// on its own.
+inline fn wakePoller(ring: *Ring) !void {
+    if ((@atomicLoad(u32, ring.sq_flags, .seq_cst) & linux.IORING_SQ_NEED_WAKEUP) == 0) {
+        return;
+    }
+
+    const res = linux.io_uring_enter(
+        ring.fd,
+        0,
+        0,
+        linux.IORING_ENTER_SQ_WAKEUP,
+        null,
+    );
+
+    const err = linux.errno(res);
+    if (err != .SUCCESS) {
+        return posix.unexpectedErrno(err);
+    }
+}
+
 /// A single io_uring instance configured with SQPOLL, so a dedicated kernel
 /// thread polls the submission queue.
 ///
@@ -158,6 +190,7 @@ pub const Ring = struct {
 
     sq_head: *u32,
     sq_tail: *u32,
+    sq_flags: *u32,
     sq_mask: u32,
     sq_array: [*]u32,
     sq_entries: [*]linux.io_uring_sqe,
@@ -252,6 +285,7 @@ pub const Ring = struct {
 
             .sq_head = @ptrCast(@alignCast(sqBase + params.sq_off.head)),
             .sq_tail = @ptrCast(@alignCast(sqBase + params.sq_off.tail)),
+            .sq_flags = @ptrCast(@alignCast(sqBase + params.sq_off.flags)),
             .sq_mask = sqMaskPtr.*,
             .sq_array = @ptrCast(@alignCast(sqBase + params.sq_off.array)),
             .sq_entries = @ptrCast(@alignCast(sqesMmap.ptr)),
@@ -501,7 +535,7 @@ pub const Ring = struct {
     }
 
     // try to retrieve a room for a new op.
-    inline fn getOpSlot(self: *Self) !struct { idx: u32, entry: *linux.io_uring_sqe, head: u32 } {
+    inline fn getOpSlot(self: *Self) !struct { idx: u32, entry: *linux.io_uring_sqe } {
         const tail = self.sq_tail.*;
         const head = @atomicLoad(u32, self.sq_head, .acquire);
 
@@ -514,46 +548,23 @@ pub const Ring = struct {
 
         @memset(std.mem.asBytes(sqe), 0);
 
-        return .{ .idx = sqeIdx, .entry = sqe, .head = head };
+        return .{ .idx = sqeIdx, .entry = sqe };
     }
 
     // push a task.
-    fn commitOp(self: *Self, idx: u32, cachedHead: u32) !void {
+    fn commitOp(self: *Self, idx: u32) !void {
         self.sq_array[idx] = idx;
 
-        const currentTail = self.sq_tail.*;
-        const nextTail = currentTail + 1;
+        @atomicStore(u32, self.sq_tail, self.sq_tail.* + 1, .release);
 
-        @atomicStore(u32, self.sq_tail, nextTail, .release);
-
-        if (currentTail != cachedHead) {
-            return;
-        }
-
-        const freshHead = @atomicLoad(u32, self.sq_head, .acquire);
-        if (currentTail != freshHead) {
-            return;
-        }
-
-        var sig: linux.sigset_t = undefined;
-        const res = linux.io_uring_enter(
-            self.fd,
-            1,
-            0,
-            linux.IORING_ENTER_SQ_WAKEUP,
-            &sig,
-        );
-        if (res >= 0) {
-            return;
-        }
-
-        return posix.unexpectedErrno(linux.errno(-res));
+        return wakePoller(self);
     }
 
     /// Opens a batched submission window over the SQ. It snapshots the current
     /// SQ head and tail and hands back a `BatchSQ` that reserves SQEs without
-    /// publishing them, so many operations can be flushed with a single
-    /// `io_uring_enter`. Returns null when the ring is already full.
+    /// publishing them, so many operations can be flushed with a single tail
+    /// publish, and at most one kernel wakeup. Returns null when the ring is
+    /// already full.
     pub inline fn batchedSQ(self: *Self) ?BatchSQ {
         const tail = self.sq_tail.*;
         const head = @atomicLoad(u32, self.sq_head, .acquire);
@@ -610,7 +621,7 @@ pub const Ring = struct {
         sqe.flags = flags.flags();
         sqe.rw_flags = rw_flags;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a plain file write (`IORING_OP.WRITE`) of `len` bytes from
@@ -648,7 +659,7 @@ pub const Ring = struct {
         sqe.flags = flags.flags();
         sqe.rw_flags = rw_flags;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a vectored write (`IORING_OP.WRITEV`) that gathers the
@@ -681,7 +692,7 @@ pub const Ring = struct {
         sqe.flags = flags.flags();
         sqe.rw_flags = rw_flags;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a socket send (`IORING_OP.SEND`) of `len` bytes from `dataPtr` to
@@ -708,7 +719,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Sends `len` bytes from `dataPtr` through slot `slot` of the fixed-file
@@ -739,7 +750,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Zero-copy send (`IORING_OP.SEND_ZC`) straight out of a buffer that was
@@ -781,7 +792,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a read (`IORING_OP.READ`) that lets the kernel pick a buffer from
@@ -819,7 +830,7 @@ pub const Ring = struct {
         sqe.buf_index = bgid;
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a read (`IORING_OP.READ`) of up to `dst.len` bytes from
@@ -844,7 +855,7 @@ pub const Ring = struct {
         sqe.flags = flags.flags();
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a read (`IORING_OP.READ`) of up to `dst.len` bytes from
@@ -877,7 +888,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a vectored read (`IORING_OP.READV`) that scatters up to the
@@ -906,7 +917,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a single socket receive (`IORING_OP.RECV`) that fills a buffer
@@ -941,7 +952,7 @@ pub const Ring = struct {
         sqe.buf_index = bgid;
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a single socket receive (`IORING_OP.RECV`) of up to `buf.len`
@@ -966,7 +977,7 @@ pub const Ring = struct {
         sqe.flags = flags.flags();
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Receives up to `buf.len` bytes from slot `slot` of the fixed-file table
@@ -996,7 +1007,7 @@ pub const Ring = struct {
         sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Arms a multishot receive (`IORING_OP.RECV` with `IORING_RECV_MULTISHOT`)
@@ -1032,7 +1043,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.ioprio = linux.IORING_RECV_MULTISHOT;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Asynchronously opens a subdirectory relative to `baseDirFd`
@@ -1072,7 +1083,7 @@ pub const Ring = struct {
         // Force the operation into the background io-wq pool
         sqe.flags = linux.IOSQE_ASYNC | flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Asynchronously opens or creates a file inside `dirFd`
@@ -1115,7 +1126,7 @@ pub const Ring = struct {
         // Keep SQPOLL from going to sleep: offload to io-wq workers
         sqe.flags = linux.IOSQE_ASYNC | flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Asynchronously closes `targetFd` (`IORING_OP.CLOSE`).
@@ -1138,7 +1149,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = linux.IOSQE_ASYNC | flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Closes slot `slot` of the fixed-file table, a "close direct"
@@ -1171,7 +1182,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = (flags.flags() & ~@as(u8, linux.IOSQE_FIXED_FILE)) | linux.IOSQE_ASYNC;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Arms a multishot accept (`IORING_OP.ACCEPT` with
@@ -1208,7 +1219,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Submits a one-shot accept (`IORING_OP.ACCEPT`) on `listenFd`.
@@ -1232,7 +1243,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Asynchronously renames a file within the directory `baseDirFd`
@@ -1275,7 +1286,7 @@ pub const Ring = struct {
         // Force the operation into kernel io-wq workers, since RENAME locks VFS metadata
         sqe.flags = linux.IOSQE_ASYNC | flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Binds `fd` to the local address described by `addr`/`len`
@@ -1311,7 +1322,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Connects `fd` to the peer address described by `addr`/`len`
@@ -1346,7 +1357,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Binds slot `slot` of the fixed-file table to the local address described
@@ -1373,7 +1384,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Connects slot `slot` of the fixed-file table to the peer address
@@ -1400,7 +1411,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags() | linux.IOSQE_FIXED_FILE;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Binds `fd` to the IPv4 endpoint `ip_str`:`port`.
@@ -1569,7 +1580,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Sends a wakeup to another io_uring (`IORING_OP.MSG_RING`) identified by
@@ -1602,7 +1613,7 @@ pub const Ring = struct {
         // so we leave sqe.user_data at zero (already zeroed in getOpSlot).
         // The task will execute on the current CPU instantly without blocking.
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Sends a wakeup to another io_uring (`IORING_OP.MSG_RING`) identified by
@@ -1661,7 +1672,7 @@ pub const Ring = struct {
 
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Arms a periodic ticker (`IORING_OP.TIMEOUT` with
@@ -1718,7 +1729,7 @@ pub const Ring = struct {
 
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Attaches a timeout (`IORING_OP.LINK_TIMEOUT`) that cancels the operation
@@ -1762,7 +1773,7 @@ pub const Ring = struct {
         // Use the global constant for the timer instead of a custom taskIdx
         sqe.user_data = taskIdx;
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Cancels an in-flight operation whose `user_data` equals
@@ -1798,7 +1809,7 @@ pub const Ring = struct {
         sqe.user_data = taskIdx;
         sqe.flags = flags.flags();
 
-        return self.commitOp(targetSlot.idx, targetSlot.head);
+        return self.commitOp(targetSlot.idx);
     }
 
     /// Removes and returns the next completion, or null if the CQ is empty.
@@ -1839,8 +1850,9 @@ pub const Ring = struct {
     /// Opens a batched consumption window over the CQ. It snapshots the current
     /// CQ head and tail and hands back a `BatchedCQ` that reads completions
     /// without publishing the consumed head, so many completions can be drained
-    /// and flushed with a single `io_uring_enter` on `commit`. Returns null when
-    /// there is nothing to consume, i.e. as soon as the head reaches the tail.
+    /// and released with a single atomic head store on `commit`. Returns null
+    /// when there is nothing to consume, i.e. as soon as the head reaches the
+    /// tail.
     ///
     /// `maxEntries` caps how many completions the window exposes: the instance
     /// returns null after that many pops, even if the ring holds more, so a
@@ -1941,9 +1953,10 @@ pub const Ring = struct {
 ///
 /// Operations pushed through it are written into the ring but stay invisible
 /// to the kernel until `commit` advances the ring's tail. This lets callers
-/// queue many operations and flush them with a single wakeup. Each push
-/// returns null once the window is exhausted, i.e. as soon as it would
-/// overwrite an SQE the kernel has not consumed yet.
+/// queue many operations and publish them with a single tail store, which
+/// wakes the SQPOLL thread only if it has parked itself. Each push returns
+/// null once the window is exhausted, i.e. as soon as it would overwrite an
+/// SQE the kernel has not consumed yet.
 pub const BatchSQ = struct {
     const Self = @This();
 
@@ -2258,38 +2271,23 @@ pub const BatchSQ = struct {
     }
 
     /// Publishes every SQE pushed so far by atomically moving the ring's tail,
-    /// then nudges the kernel poller so it observes the new entries.
+    /// then wakes the SQPOLL thread only if it has parked itself.
     pub fn commit(self: *Self) !void {
-        const ring = self.ring;
+        @atomicStore(u32, self.ring.sq_tail, self.tail, .release);
 
-        @atomicStore(u32, ring.sq_tail, self.tail, .release);
-
-        var sig: linux.sigset_t = undefined;
-        const res = linux.io_uring_enter(
-            ring.fd,
-            1,
-            0,
-            linux.IORING_ENTER_SQ_WAKEUP,
-            &sig,
-        );
-
-        const err = linux.errno(res);
-        if (err == .SUCCESS) {
-            return;
-        }
-
-        return posix.unexpectedErrno(err);
+        return wakePoller(self.ring);
     }
 };
 
 /// A streaming view over the submission queue, initialized in place by
 /// `Ring.streamedSQ`.
 ///
-/// It mirrors `BatchSQ` (same `push*` surface and single-wakeup `commit`) but
-/// is meant to be kept alive: every `commit` re-reads the ring's live SQ head
-/// and tail, so the window slides forward as the kernel consumes the entries
-/// and the same handle can drive one submission round after another. Each push
-/// still returns null once the window is exhausted, i.e. as soon as it would
+/// It mirrors `BatchSQ` (same `push*` surface, and a `commit` that wakes the
+/// SQPOLL thread only when it has parked itself) but is meant to be kept
+/// alive: every `commit` re-reads the ring's live SQ head and tail, so the
+/// window slides forward as the kernel consumes the entries and the same
+/// handle can drive one submission round after another. Each push still
+/// returns null once the window is exhausted, i.e. as soon as it would
 /// overwrite an SQE the kernel has not consumed yet.
 pub const StreamSQ = struct {
     const Self = @This();
@@ -2612,27 +2610,14 @@ pub const StreamSQ = struct {
     }
 
     /// Publishes every SQE pushed so far by atomically moving the ring's tail,
-    /// nudges the kernel poller so it observes the new entries, and then
-    /// re-reads the ring's live head and tail so the window slides forward for
-    /// the next round. The handle stays valid and reusable across commits.
+    /// wakes the SQPOLL thread only if it has parked itself, and then re-reads
+    /// the ring's live head and tail so the window slides forward for the next
+    /// round. The handle stays valid and reusable across commits.
     pub fn commit(self: *Self) !void {
         const ring = self.ring;
 
         @atomicStore(u32, ring.sq_tail, self.tail, .release);
-
-        var sig: linux.sigset_t = undefined;
-        const res = linux.io_uring_enter(
-            ring.fd,
-            1,
-            0,
-            linux.IORING_ENTER_SQ_WAKEUP,
-            &sig,
-        );
-
-        const err = linux.errno(res);
-        if (err != .SUCCESS) {
-            return posix.unexpectedErrno(err);
-        }
+        try wakePoller(ring);
 
         self.head = @atomicLoad(u32, ring.sq_head, .acquire);
         self.tail = ring.sq_tail.*;
@@ -2643,9 +2628,9 @@ pub const StreamSQ = struct {
 ///
 /// Completions are read through it into a local cursor without moving the
 /// ring's consumed head, so the kernel keeps treating them as unconsumed until
-/// `commit` publishes the advanced head with a single wakeup. Each `popCQE`
-/// returns null once the window is exhausted, i.e. as soon as it reaches the
-/// tail captured when the batch was opened.
+/// `commit` publishes the advanced head. Each `popCQE` returns null once the
+/// window is exhausted, i.e. as soon as it reaches the tail captured when the
+/// batch was opened.
 pub const BatchCQ = struct {
     const Self = @This();
 
@@ -2676,28 +2661,10 @@ pub const BatchCQ = struct {
     }
 
     /// Publishes every popped completion by atomically moving the ring's
-    /// consumed head to the batch cursor, then nudges the kernel poller so it
-    /// notices the freed completion slots.
-    pub fn commit(self: *Self) !void {
-        const ring = self.ring;
-
-        @atomicStore(u32, ring.cq_head, self.head, .release);
-
-        var sig: linux.sigset_t = undefined;
-        const res = linux.io_uring_enter(
-            ring.fd,
-            0,
-            0,
-            linux.IORING_ENTER_SQ_WAKEUP,
-            &sig,
-        );
-
-        const err = linux.errno(res);
-        if (err == .SUCCESS) {
-            return;
-        }
-
-        return posix.unexpectedErrno(err);
+    /// consumed head to the batch cursor. Freeing CQ slots needs no kernel
+    /// wakeup: the SQPOLL thread sees the advanced head on its own.
+    pub fn commit(self: *Self) void {
+        @atomicStore(u32, self.ring.cq_head, self.head, .release);
     }
 };
 
@@ -2969,14 +2936,16 @@ test "write pushes carry rw_flags into the SQE" {
     var array: [depth]u32 = undefined;
     var head: u32 = 0;
     var tail: u32 = 1;
+    var sqFlags: u32 = 0;
 
-    // A fabricated SQ ring: only the fields the write family touches are set
-    // up, and head differs from tail so `commitOp` takes its early-exit path
-    // and never reaches `io_uring_enter`.
+    // A fabricated SQ ring: only the fields the push family touches are set
+    // up. `sq_flags` stays clear, so `wakePoller` takes its no-syscall path
+    // even though `fd` is not a real ring.
     var ring: Ring = undefined;
     ring.fd = -1;
     ring.sq_head = &head;
     ring.sq_tail = &tail;
+    ring.sq_flags = &sqFlags;
     ring.sq_mask = depth - 1;
     ring.sq_array = &array;
     ring.sq_entries = &entries;
@@ -3009,4 +2978,10 @@ test "write pushes carry rw_flags into the SQE" {
     try std.testing.expectEqual(linux.RWF.DSYNC, ring.sq_entries[0].rw_flags);
     try std.testing.expect(!stream.hasRoom());
     try std.testing.expect(stream.pushWrite(-1, 0, "x", 1, .{}, 0) == null);
+
+    // A clear `NEED_WAKEUP` bit means the poller is already awake, so the
+    // commit must not enter the kernel. The fabricated fd would fail the
+    // syscall with EBADF, so success here proves no enter happened.
+    stream.tail = ring.sq_tail.*;
+    try stream.commit();
 }

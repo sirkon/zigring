@@ -1049,7 +1049,7 @@ test "batchedCQ caps the drained entries" {
         fds[seen] = @intCast(cqe.res);
         seen += 1;
     }
-    try capped.commit();
+    capped.commit();
     try std.testing.expectEqual(@as(u32, 1), seen);
 
     // The remaining three completions must still be visible afterwards.
@@ -1058,7 +1058,7 @@ test "batchedCQ caps the drained entries" {
         fds[seen] = @intCast(cqe.res);
         seen += 1;
     }
-    try rest.commit();
+    rest.commit();
     try std.testing.expectEqual(@as(u32, 4), seen);
 
     for (fds) |fd| {

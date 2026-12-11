@@ -58,7 +58,8 @@ pub const CQE = ring.CQE;
 /// A batched view over the submission queue, opened with `Ring.batchedSQ`.
 ///
 /// Several operations can be reserved through it and published with a single
-/// `commit`, collapsing many submissions into one kernel wakeup.
+/// `commit`, collapsing many submissions into one tail publish and at most one
+/// kernel wakeup.
 pub const BatchSQ = ring.BatchSQ;
 
 /// A streaming view over the submission queue, initialized in place with
